@@ -132,7 +132,7 @@ def _iterate_with_timeouts(gen: Iterator[Any], first_timeout: float, next_timeou
 class ModelRouter:
     def __init__(self, targets: list[Target], groq_api_key: str, gemini_api_key: str,
                  request_timeout: float = 20.0, first_token_timeout: float = 10.0,
-                 token_timeout: float = 30.0):
+                 token_timeout: float = 30.0, retry_wait_max: float = 6.0):
         self.groq_api_key = groq_api_key
         self.gemini_api_key = gemini_api_key
         self.targets = [
@@ -142,6 +142,7 @@ class ModelRouter:
         self.request_timeout = request_timeout
         self.first_token_timeout = first_token_timeout
         self.token_timeout = token_timeout
+        self.retry_wait_max = retry_wait_max
         self._cooldown_until: dict[Target, float] = {}
         self._lock = threading.Lock()
         self._groq = None
@@ -209,23 +210,47 @@ class ModelRouter:
             return self._stream_groq(target.model, system, messages, max_tokens, temperature)
         return self._stream_gemini(target.model, system, messages, max_tokens, temperature)
 
+    @staticmethod
+    def _groq_kwarg_variants(model: str, base: dict[str, Any], temperature: float) -> list[dict[str, Any]]:
+        """Most specific parameters first. A 400 on one variant (a parameter the model does not
+        accept) moves on to the next, so a parameter mismatch never takes a model out of service."""
+        if model.startswith("qwen/"):
+            # Instruct (non-thinking) mode: hidden reasoning would eat the token budget.
+            sampling = {"temperature": 0.7, "top_p": 0.8}
+            return [
+                {**base, **sampling, "reasoning_effort": "none", "reasoning_format": "hidden"},
+                {**base, **sampling, "reasoning_effort": "none"},
+                {**base, **sampling},
+            ]
+        if model.startswith("openai/gpt-oss-"):
+            sampling = {"temperature": temperature}
+            return [
+                {**base, **sampling, "reasoning_effort": "low", "include_reasoning": False},
+                {**base, **sampling, "reasoning_effort": "low"},
+                {**base, **sampling},
+            ]
+        return [{**base, "temperature": temperature}]
+
     def _stream_groq(self, model: str, system: str, messages, max_tokens: int, temperature: float):
-        kwargs: dict[str, Any] = {
+        base = {
             "model": model,
             "messages": [{"role": "system", "content": system}, *messages],
             "max_completion_tokens": max_tokens,
             "stream": True,
         }
-        if model.startswith("qwen/"):
-            # Instruct (non-thinking) mode; hidden reasoning would eat the token budget.
-            kwargs.update({"reasoning_effort": "none", "reasoning_format": "hidden",
-                           "temperature": 0.7, "top_p": 0.8})
-        elif model.startswith("openai/gpt-oss-"):
-            kwargs.update({"reasoning_effort": "low", "reasoning_format": "hidden"})
-        else:
-            kwargs["temperature"] = temperature
+        variants = self._groq_kwarg_variants(model, base, temperature)
+        stream = None
+        for index, kwargs in enumerate(variants):
+            try:
+                stream = self._groq_client().chat.completions.create(**kwargs)
+                break
+            except Exception as exc:  # noqa: BLE001
+                if getattr(exc, "status_code", None) == 400 and index < len(variants) - 1:
+                    logger.warning("Groq rejected parameters for %s (%s); retrying with fewer", model, exc)
+                    continue
+                raise
 
-        for chunk in self._groq_client().chat.completions.create(**kwargs):
+        for chunk in stream:
             if not chunk.choices:
                 continue
             choice = chunk.choices[0]
@@ -267,43 +292,57 @@ class ModelRouter:
             raise AllProvidersFailed("No chat provider is configured.")
 
         failures: list[str] = []
-        for target in self._ordered():
-            started = time.perf_counter()
-            events = _iterate_with_timeouts(
-                self._open(target, system, messages, max_tokens, temperature),
-                self.first_token_timeout, self.token_timeout,
-            )
-            try:
-                first = next(events, None)
-                if first is None or isinstance(first, _Finish):
-                    raise RuntimeError("empty response")
-            except Exception as exc:  # noqa: BLE001 - any pre-token failure triggers fallback
-                cooldown, kind = classify_error(exc)
-                self._mark_failed(target, cooldown)
-                failures.append(f"{target.label()}={kind}")
-                logger.warning("Fallback: %s failed before first token (%s, %s); cooling %ss",
-                               target.label(), kind, type(exc).__name__, int(cooldown))
+        for attempt in (1, 2):
+            waits: list[float] = []
+            for target in self._ordered():
+                started = time.perf_counter()
+                events = _iterate_with_timeouts(
+                    self._open(target, system, messages, max_tokens, temperature),
+                    self.first_token_timeout, self.token_timeout,
+                )
+                try:
+                    first = next(events, None)
+                    if first is None or isinstance(first, _Finish):
+                        raise RuntimeError("empty response")
+                except Exception as exc:  # noqa: BLE001 - any pre-token failure triggers fallback
+                    cooldown, kind = classify_error(exc)
+                    self._mark_failed(target, cooldown)
+                    failures.append(f"{target.label()}={kind}({type(exc).__name__})")
+                    if kind in {"rate_limited", "too_large"}:
+                        waits.append(cooldown)
+                    logger.warning("Fallback: %s failed before first token (%s, %s: %s); cooling %ss",
+                                   target.label(), kind, type(exc).__name__, str(exc)[:200], int(cooldown))
+                    continue
+
+                self._mark_ok(target)
+                logger.info("First token: %s ttft_ms=%s", target.label(),
+                            round((time.perf_counter() - started) * 1000))
+                yield {"provider": target.provider}
+                yield {"token": first}
+
+                finish = "stop"
+                try:
+                    for item in events:
+                        if isinstance(item, _Finish):
+                            finish = item.reason
+                        elif item:
+                            yield {"token": item}
+                except Exception as exc:  # noqa: BLE001
+                    cooldown, kind = classify_error(exc)
+                    self._mark_failed(target, cooldown)
+                    logger.error("Stream interrupted on %s (%s)", target.label(), kind)
+                    raise StreamInterrupted(kind) from exc
+                yield {"finish": finish}
+                return
+
+            # Everything was only rate limited, and a window opens within a few seconds
+            # (per-minute limits): wait once and try again instead of showing an error.
+            if attempt == 1 and waits and len(waits) == len(self.targets) and min(waits) <= self.retry_wait_max:
+                logger.warning("All targets rate limited; retrying once in %.1fs", min(waits))
+                time.sleep(min(waits))
+                with self._lock:
+                    self._cooldown_until.clear()
                 continue
-
-            self._mark_ok(target)
-            logger.info("First token: %s ttft_ms=%s", target.label(),
-                        round((time.perf_counter() - started) * 1000))
-            yield {"provider": target.provider}
-            yield {"token": first}
-
-            finish = "stop"
-            try:
-                for item in events:
-                    if isinstance(item, _Finish):
-                        finish = item.reason
-                    elif item:
-                        yield {"token": item}
-            except Exception as exc:  # noqa: BLE001
-                cooldown, kind = classify_error(exc)
-                self._mark_failed(target, cooldown)
-                logger.error("Stream interrupted on %s (%s)", target.label(), kind)
-                raise StreamInterrupted(kind) from exc
-            yield {"finish": finish}
-            return
+            break
 
         raise AllProvidersFailed("; ".join(failures) or "no targets available")

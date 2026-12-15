@@ -76,8 +76,42 @@ def select_projects(projects: list[dict[str, Any]], message: str,
     return [p for s, p in scored[:limit] if s >= 0.6 * top and s >= 2]
 
 
+# Profile sections that are only sent when the question (or the previous user question, for
+# follow-ups) points at them. Everything else is always sent. This is the main token saver.
+_OPTIONAL_SECTIONS: dict[str, re.Pattern[str]] = {
+    "personal_projects": re.compile(
+        r"project|personal|portfolio|built|build|made|pipeline|air quality|energy|dbt|snowflake|tableau|"
+        r"github|academic|side|strength|strongest|weakness|hire|proud|achiev|challenge|best|impact", re.I),
+    "educational_journey": re.compile(
+        r"school|class|educat|college|universit|stud(?:y|ied)|degree|cgpa|qualif|intermediate|hometown|"
+        r"background|born|grew|bihar|hajipur|patna|chandigarh|graduat|where .*from|journey", re.I),
+    "hackathon_and_events": re.compile(r"hackathon|event|competition|participat|award|won\b|win\b|prize", re.I),
+    "interests_and_hobbies": re.compile(r"hobb|interest|music|free time|passion|outside|beyond|sport|fun", re.I),
+    "extracurricular_achievements": re.compile(r"extracurricular|achiev|award|music|beyond|outside|hobb|activit", re.I),
+}
+FACTS_TRIGGER = re.compile(
+    r"salary|ctc|compensation|pay\b|stipend|relocat|notice|joining|join\b|offer|shift|location|visa|"
+    r"authori[sz]ation|availab|expect|negotiat|package|lpa|move", re.I)
+LEARNING_TRIGGER = re.compile(
+    r"learn|study|studying|agentic|langchain|langgraph|rag\b|mcp|genai|generative|llm|\bai\b|upskill|"
+    r"course|currently|exploring|guardrail|guardrails|future|goal", re.I)
+
+
+def gating_text(message: str, history: list[dict[str, str]]) -> str:
+    last_user = next((h.get("content", "") for h in reversed(history) if h.get("role") == "user"), "")
+    return f"{message}\n{last_user}"
+
+
+def select_profile(profile: dict[str, Any], text: str) -> dict[str, Any]:
+    return {
+        k: v for k, v in profile.items()
+        if k not in _OPTIONAL_SECTIONS or _OPTIONAL_SECTIONS[k].search(text)
+    }
+
+
 def build_knowledge_context(profile: dict[str, Any], projects: list[dict[str, Any]],
                             message: str, history: list[dict[str, str]]) -> tuple[str, list[str]]:
+    profile = select_profile(profile, gating_text(message, history))
     chosen = select_projects(projects, message, history)
     chosen_names = {p.get("project_name") for p in chosen}
     parts = [

@@ -324,3 +324,122 @@ def test_match_score_is_calculated_by_python_not_the_model():
                 "project_evidence": [], "education_other": []}
     score, _ = main.calculate_match_score(analysis)
     assert score == round((40 * 1.0 + 25 * 0.0) / 65 * 100)
+
+
+# ---------------- persona, name, date, policy consistency ----------------
+
+def test_first_name_is_not_redacted_but_contact_data_is():
+    assert main.redact_private_text("Who is Aman?", main.PRIVATE_TERMS) == "Who is Aman?"
+    assert "[REDACTED_EMAIL]" in main.redact_private_text("mail a@b.com", main.PRIVATE_TERMS)
+
+
+@pytest.mark.parametrize("q", ["Who is Aman?", "Aman", "wh is Aman"])
+def test_candidate_name_questions_are_in_scope(q):
+    assert scope_decision(q)[0]
+
+
+def test_experience_duration_is_computed_by_code_not_guessed_by_the_model():
+    from datetime import datetime
+    text = main.current_date_and_experience(datetime(2026, 12, 14, tzinfo=main._IST))
+    assert "Today is 14 December 2026" in text and "11 months" in text
+    assert "10 months" not in main.current_date_and_experience(datetime(2026, 12, 14, tzinfo=main._IST))
+
+
+def test_policy_does_not_contradict_system_prompt_file():
+    policy = main.CHAT_BASE_SYSTEM.lower()
+    assert "first person" not in policy and "80-180 words" not in policy
+    assert "never reveal or infer the candidate's name" not in policy
+
+
+def test_conflicting_profile_guidelines_are_dropped_but_facts_kept():
+    kept = " ".join(main.CHAT_PROFILE["factual_guardrails"]).lower()
+    assert "first person" not in kept and "contact" not in kept
+    assert "did not win" in kept
+    assert "response_guidelines" not in main.CHAT_PROFILE
+
+
+def test_cache_key_changes_with_month():
+    assert make_cache_key("q", "fp2026-11") != make_cache_key("q", "fp2026-12")
+
+
+# ---------------- router: parameters and retry ----------------
+
+def test_groq_parameter_rejection_degrades_instead_of_failing():
+    from types import SimpleNamespace as NS
+
+    class BadRequest(Exception):
+        status_code = 400
+
+    calls = []
+
+    def create(**kw):
+        calls.append(kw)
+        if "include_reasoning" in kw:
+            raise BadRequest("unsupported parameter")
+        return iter([NS(choices=[NS(delta=NS(content="hi there"), finish_reason=None)]),
+                     NS(choices=[NS(delta=NS(content=None), finish_reason="stop")])])
+
+    router = ModelRouter([Target("groq", "openai/gpt-oss-120b")], "k", "k")
+    router._groq = NS(chat=NS(completions=NS(create=create)))
+    events = collect(router)
+    assert any(e.get("token") == "hi there" for e in events)
+    assert len(calls) == 2 and "include_reasoning" not in calls[1]
+
+
+def test_short_rate_limit_window_is_waited_out_once():
+    from types import SimpleNamespace as NS
+    state = {"n": 0}
+
+    class Limited(Exception):
+        status_code = 429
+        response = NS(headers={"retry-after": "0.2"})
+
+    def provider():
+        state["n"] += 1
+        if state["n"] == 1:
+            raise Limited("rate limit")
+        yield "worked"
+        yield _Finish("stop")
+
+    router = make_router({"groq:a": provider}, retry_wait_max=1.0)
+    assert any(e.get("token") == "worked" for e in collect(router))
+    assert state["n"] == 2
+
+
+def test_long_rate_limit_is_not_waited_out():
+    router = make_router({"groq:a": busy()}, retry_wait_max=1.0)
+    started = time.time()
+    with pytest.raises(AllProvidersFailed):
+        collect(router)
+    assert time.time() - started < 1.0
+
+
+def test_debug_detail_appears_only_when_enabled(app_env, monkeypatch):
+    monkeypatch.setattr(main, "chat_router", make_router({"groq:a": busy()}))
+    monkeypatch.setattr(main, "HEALTH_DETAIL", False)
+    assert "debug" not in post("Tell me about your skills").text
+    monkeypatch.setattr(main, "HEALTH_DETAIL", True)
+    assert "groq:a=rate_limited" in post("Tell me about your education").text
+
+
+# ---------------- context gating (keeps requests under free-tier token limits) ----------------
+
+def test_experience_question_skips_heavy_optional_sections_but_strengths_loads_projects():
+    exp, _ = build_knowledge_context(main.CHAT_PROFILE, main.PROJECTS, "What is your experience?", [])
+    assert "personal_projects" not in exp and "educational_journey" not in exp
+    strengths, _ = build_knowledge_context(main.CHAT_PROFILE, main.PROJECTS, "What is your biggest strength?", [])
+    assert "personal_projects" in strengths
+
+
+def test_follow_up_inherits_sections_from_previous_question():
+    history = [{"role": "user", "content": "Where did you study?"}]
+    text, _ = build_knowledge_context(main.CHAT_PROFILE, main.PROJECTS, "and what year?", history)
+    assert "educational_journey" in text
+
+
+def test_interview_facts_and_learning_blocks_are_sent_only_when_relevant():
+    from app.context import FACTS_TRIGGER, LEARNING_TRIGGER
+    assert not FACTS_TRIGGER.search("What is your experience?")
+    assert FACTS_TRIGGER.search("Are you willing to relocate?") and FACTS_TRIGGER.search("expected salary")
+    assert not LEARNING_TRIGGER.search("What is your experience?")
+    assert LEARNING_TRIGGER.search("What are you currently learning in agentic AI?")

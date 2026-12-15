@@ -195,6 +195,19 @@ _ADDRESSED_TO_CANDIDATE_RE = re.compile(
 )
 
 
+_CANDIDATE_NAME_RE: re.Pattern[str] | None = None
+
+
+def register_candidate_names(names: list[str]) -> None:
+    """The candidate's first name alone ("Who is Aman?", "Aman") is an in-scope question."""
+    global _CANDIDATE_NAME_RE
+    names = [n for n in names if n]
+    _CANDIDATE_NAME_RE = (
+        re.compile(r"(?<!\w)(?:" + "|".join(re.escape(n) for n in names) + r")(?!\w)", re.I)
+        if names else None
+    )
+
+
 def scope_decision(message: str, has_history: bool = False) -> tuple[bool, str]:
     """Default-deny scope check. Returns (allowed, reason) for logging/tests."""
     text = message.strip().lower()
@@ -212,6 +225,8 @@ def scope_decision(message: str, has_history: bool = False) -> tuple[bool, str]:
     if _OFF_TOPIC_RE.search(text):
         return False, "off-topic"
 
+    if _CANDIDATE_NAME_RE and _CANDIDATE_NAME_RE.search(text):
+        return True, "candidate-name"
     if any(p.search(text) for p in _INTERVIEW_SCOPE_PATTERNS):
         return True, "interview-pattern"
     if _SCOPE_TERMS_RE.search(text):
